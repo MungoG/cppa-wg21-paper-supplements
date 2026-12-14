@@ -10,7 +10,7 @@ Additional supplementary documents and files for reference by published WG21 pap
 | P4014R3 | The Sender Sub-Language For Beginners | [`p4014r3-sender-sub-language.cpp`](2026-12-december/p4014r3-sender-sub-language.cpp) | C++23 with `NVIDIA/stdexec` (`main`, commit `208476fc` or later); CC0 1.0 Universal |
 | P4089R2 | On the Diversity of Task Types: Why One `task` is Not Enough | [`p4089r2-task-diversity.cpp`](2026-12-december/p4089r2-task-diversity.cpp) | Standalone C++20 |
 | P4286R0 | Why Coroutine Executors Have No Error Channel: From P2464R0 to C++26 | [`p4286r0-infallible-scheduling.cpp`](2026-12-december/p4286r0-infallible-scheduling.cpp) | Standalone C++20 |
-| P4513R0 | One Continuation Handle at the Reactor Boundary | [`p4513r0-reactor-continuations.cpp`](2026-12-december/p4513r0-reactor-continuations.cpp) | Linux C++23 with `liburing`, `RobertLeahy/stdexec` (`jm_20261205`), Boost.Capy, and Boost.Corosio |
+| P4513R0 | One Continuation Handle at the Reactor Boundary | [`p4513r0-reactor-continuations.cpp`](2026-12-december/p4513r0-reactor-continuations.cpp) | Linux C++23 with `liburing`, `NVIDIA/stdexec` (commit `307b83c5`), Boost.Capy, and Boost.Corosio |
 
 Build commands are documented at the top of each `.cpp` file.
 
