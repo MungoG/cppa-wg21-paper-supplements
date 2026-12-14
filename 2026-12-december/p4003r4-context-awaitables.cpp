@@ -680,6 +680,17 @@ public:
     void push(work_item&& w) noexcept { push_node(w.release()); }
     void push(work_node* node) noexcept { push_node(node); }
 
+    void push_front(work_item&& w) noexcept
+    {
+        auto* n = w.release();
+        if (!n)
+            return;
+        n->next = head_;
+        head_ = n;
+        if (!tail_)
+            tail_ = n;
+    }
+
     work_item pop() noexcept
     {
         if (!head_)
@@ -690,6 +701,21 @@ public:
         if (!head_)
             tail_ = nullptr;
         return work_item{n};
+    }
+
+    void splice(work_queue&& other) noexcept { splice(other); }
+
+    void splice(work_queue& other) noexcept
+    {
+        if (this == &other || !other.head_)
+            return;
+        if (tail_)
+            tail_->next = other.head_;
+        else
+            head_ = other.head_;
+        tail_ = other.tail_;
+        other.head_ = nullptr;
+        other.tail_ = nullptr;
     }
 
     void clear() noexcept
@@ -837,8 +863,7 @@ public:
     [[nodiscard]] std::coroutine_handle<> dispatch();
     [[nodiscard]] std::coroutine_handle<> release_handle() noexcept;
     [[nodiscard]] std::coroutine_handle<> handle() const noexcept;
-
-    // addr designates the chain's work_node, as work_item::release returns
+    [[nodiscard]] void* release_address() noexcept;
     static coro_chain from_address(void* addr) noexcept;
 };
 
@@ -1406,9 +1431,14 @@ inline std::coroutine_handle<> coro_chain::handle() const noexcept
     return node_ ? state()->handle() : std::coroutine_handle<>{};
 }
 
+inline void* coro_chain::release_address() noexcept
+{
+    return static_cast<chain_state*>(std::exchange(node_, nullptr));
+}
+
 inline coro_chain coro_chain::from_address(void* addr) noexcept
 {
-    return coro_chain{static_cast<chain_state*>(static_cast<work_node*>(addr))};
+    return coro_chain{static_cast<chain_state*>(addr)};
 }
 
 // await_context - execution environment
@@ -1428,7 +1458,7 @@ inline coro_chain await_context::park(std::coroutine_handle<> h) const noexcept
 {
     assert(chain);
     chain->set_leaf(h, frame_allocator);
-    return coro_chain::from_address(static_cast<work_node*>(chain));
+    return coro_chain::from_address(chain);
 }
 
 inline bool await_context::is_unwinding() const noexcept
@@ -3197,8 +3227,10 @@ struct get_context_executor_t : stdx::forwarding_query_t
 {
     template<class Env>
         requires requires(Env const& e) {
-            { e.query(std::declval<get_context_executor_t const&>()) }
-                -> std::same_as<executor_ref>;
+            requires std::same_as<
+                std::remove_cvref_t<decltype(
+                    e.query(std::declval<get_context_executor_t const&>()))>,
+                executor_ref>;
         }
     executor_ref operator()(Env const& env) const noexcept
     {
@@ -3764,18 +3796,304 @@ inline task<> section_3_coro_checks()
         co_return;
 }
 
-// Section 3.2, compiled but not run: these need a parked chain
+// Section 3.2, matching the two mutually exclusive resumption branches
 inline void section_3_2_defer(inline_executor ex, coro_chain chain)
 {
-    // Either defer the chain:
+    // Either defer the parked chain from an async completion callback:
     ex.post(std::move(chain));
 }
 
 inline std::coroutine_handle<>
 section_3_2_resume_inline(inline_executor ex, coro_chain chain)
 {
-    // or resume it inline by symmetric transfer when already on ex:
+    // or inside await_suspend, transfer inline when already on ex:
     return ex.dispatch(std::move(chain));
+}
+
+// Section 4.2 cross-library composition across three independent namespaces
+struct row
+{
+    std::vector<char> buf;
+};
+
+struct response
+{
+    std::error_code ec;
+    std::size_t bytes = 0;
+};
+
+namespace net {
+
+struct stream
+{
+    executor_ref expected_ex;
+    std::pmr::memory_resource* expected_mr = nullptr;
+    std::size_t written = 0;
+
+    auto write_some(std::vector<char> const& buf)
+    {
+        struct write_awaitable
+        {
+            stream* self;
+            std::size_t len;
+
+            bool await_ready() const noexcept { return false; }
+
+            std::coroutine_handle<> await_suspend(
+                std::coroutine_handle<> h, await_context const* env) noexcept
+            {
+                assert(env->executor == self->expected_ex);
+                assert(env->frame_allocator == self->expected_mr);
+                assert(!env->stop_token.stop_requested());
+                self->written += len;
+                return env->executor.dispatch(env->park(h));
+            }
+
+            results<std::size_t> await_resume() const noexcept
+            {
+                return {std::error_code{}, len};
+            }
+        };
+        return write_awaitable{this, buf.size()};
+    }
+};
+
+} // namespace net
+
+namespace db {
+
+template<class T>
+class [[nodiscard]] query_task
+{
+public:
+    class promise_type : public context_awaitable_promise_base<promise_type>
+    {
+        std::optional<T> value_;
+        std::exception_ptr ep_;
+
+    public:
+        query_task get_return_object() noexcept
+        {
+            return query_task{
+                std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+
+        auto initial_suspend() noexcept
+        {
+            struct awaiter
+            {
+                promise_type* p_;
+                bool await_ready() const noexcept { return false; }
+                void await_suspend(std::coroutine_handle<>) const noexcept {}
+                void await_resume() const noexcept
+                {
+                    set_current_frame_allocator(
+                        p_->environment()->frame_allocator);
+                }
+            };
+            return awaiter{this};
+        }
+
+        auto final_suspend() noexcept
+        {
+            struct awaiter
+            {
+                promise_type* p_;
+                bool await_ready() const noexcept { return false; }
+                std::coroutine_handle<> await_suspend(
+                    std::coroutine_handle<>) const noexcept
+                {
+                    return p_->continuation();
+                }
+                void await_resume() const noexcept {}
+            };
+            return awaiter{this};
+        }
+
+        void return_value(T v) { value_.emplace(std::move(v)); }
+        void unhandled_exception() noexcept { ep_ = std::current_exception(); }
+
+        template<class Awaitable>
+        auto transform_awaitable(Awaitable&& a)
+        {
+            using A = std::decay_t<Awaitable>;
+            static_assert(
+                ContextAwaitable<A>, "query_task requires a ContextAwaitable");
+            return detail::context_awaiter<A, promise_type>{
+                std::forward<Awaitable>(a), this};
+        }
+
+        T result()
+        {
+            if (ep_)
+                std::rethrow_exception(ep_);
+            return std::move(*value_);
+        }
+    };
+
+private:
+    std::coroutine_handle<promise_type> h_;
+
+    explicit query_task(std::coroutine_handle<promise_type> h) noexcept
+        : h_(h)
+    {
+    }
+
+public:
+    ~query_task()
+    {
+        if (h_)
+            h_.destroy();
+    }
+
+    query_task(query_task&& o) noexcept : h_(std::exchange(o.h_, nullptr)) {}
+    query_task(query_task const&) = delete;
+    query_task& operator=(query_task const&) = delete;
+
+    bool await_ready() const noexcept { return false; }
+
+    std::coroutine_handle<> await_suspend(
+        std::coroutine_handle<> cont, await_context const* env) noexcept
+    {
+        h_.promise().set_continuation(cont);
+        h_.promise().set_environment(env);
+        return h_;
+    }
+
+    T await_resume() { return h_.promise().result(); }
+};
+
+static_assert(ContextAwaitable<query_task<row>>);
+static_assert(!ContextRunnable<query_task<row>>);
+
+inline query_task<row> fetch_row(int id)
+{
+    auto st = co_await this_coro::stop_token;
+    auto* mr = co_await this_coro::frame_allocator;
+    assert(st.stop_possible() && !st.stop_requested());
+    assert(mr != nullptr && get_current_frame_allocator() == mr);
+    co_return row{std::vector<char>(static_cast<std::size_t>(id), 'x')};
+}
+
+} // namespace db
+
+namespace http {
+
+template<class T>
+class [[nodiscard]] task
+{
+public:
+    class promise_type : public context_awaitable_promise_base<promise_type>
+    {
+        std::optional<T> value_;
+        std::exception_ptr ep_;
+
+    public:
+        std::exception_ptr exception() const noexcept { return ep_; }
+
+        task get_return_object() noexcept
+        {
+            return task{
+                std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+
+        auto initial_suspend() noexcept
+        {
+            struct awaiter
+            {
+                promise_type* p_;
+                bool await_ready() const noexcept { return false; }
+                void await_suspend(std::coroutine_handle<>) const noexcept {}
+                void await_resume() const noexcept
+                {
+                    set_current_frame_allocator(
+                        p_->environment()->frame_allocator);
+                }
+            };
+            return awaiter{this};
+        }
+
+        auto final_suspend() noexcept
+        {
+            struct awaiter
+            {
+                promise_type* p_;
+                bool await_ready() const noexcept { return false; }
+                std::coroutine_handle<> await_suspend(
+                    std::coroutine_handle<>) const noexcept
+                {
+                    return p_->continuation();
+                }
+                void await_resume() const noexcept {}
+            };
+            return awaiter{this};
+        }
+
+        void return_value(T v) { value_.emplace(std::move(v)); }
+        void unhandled_exception() noexcept { ep_ = std::current_exception(); }
+
+        template<class Awaitable>
+        auto transform_awaitable(Awaitable&& a)
+        {
+            using A = std::decay_t<Awaitable>;
+            static_assert(
+                ContextAwaitable<A>, "http::task requires a ContextAwaitable");
+            return detail::context_awaiter<A, promise_type>{
+                std::forward<Awaitable>(a), this};
+        }
+
+        T&& result() noexcept { return std::move(*value_); }
+    };
+
+private:
+    std::coroutine_handle<promise_type> h_;
+
+    explicit task(std::coroutine_handle<promise_type> h) noexcept : h_(h) {}
+
+public:
+    ~task()
+    {
+        if (h_)
+            h_.destroy();
+    }
+
+    task(task&& o) noexcept : h_(std::exchange(o.h_, nullptr)) {}
+    task(task const&) = delete;
+    task& operator=(task const&) = delete;
+
+    bool await_ready() const noexcept { return false; }
+
+    std::coroutine_handle<> await_suspend(
+        std::coroutine_handle<> cont, await_context const* env) noexcept
+    {
+        h_.promise().set_continuation(cont);
+        h_.promise().set_environment(env);
+        return h_;
+    }
+
+    T await_resume()
+    {
+        if (h_.promise().exception())
+            std::rethrow_exception(h_.promise().exception());
+        return h_.promise().result();
+    }
+
+    std::coroutine_handle<promise_type> handle() const noexcept { return h_; }
+    void release() noexcept { h_ = nullptr; }
+};
+
+static_assert(ContextAwaitable<task<response>>);
+static_assert(ContextRunnable<task<response>>);
+
+} // namespace http
+
+// independent task and awaitable types from separate libraries
+// compose across headers while sharing await_context automatically
+inline http::task<response> handle_get(net::stream& sock, int id)
+{
+    row r = co_await db::fetch_row(id);             // db::query_task<row>
+    auto [ec, n] = co_await sock.write_some(r.buf); // leaf awaitable
+    co_return response{ec, n};
 }
 
 inline task<> section_4_6_run_checks(
@@ -3862,8 +4180,80 @@ inline void run_all(inline_context& ctx)
     // Section 3.1-3.4
     std::coroutine_handle<> h = std::noop_coroutine();
     h.resume(); // resumes on the current thread - which may be wrong
+    {
+        chain_state cs;
+        await_context env{executor_ref(ex), {}, nullptr, &cs};
+        cs.bind(h, env.executor, nullptr);
+        section_3_2_defer(ex, env.park(h));
+        assert(section_3_2_resume_inline(ex, env.park(h)) == h);
+    }
     run_sync(ex, section_3_coro_checks());
     run_async(ex)(my_coroutine());
+
+    // Section 4.2 cross-library composition & Section 4.3 work_queue / coro_chain
+    {
+        inline_context cross_ctx;
+        std::stop_source src;
+        std::pmr::monotonic_buffer_resource arena;
+        cross_ctx.set_frame_allocator(&arena);
+        auto cross_ex = cross_ctx.get_executor();
+        net::stream sock{executor_ref(cross_ex), &arena, 0};
+        detail::frame_allocator_scope scope(&arena);
+        response resp = run_sync(
+            cross_ex, src.get_token(), handle_get(sock, 24));
+        assert(!resp.ec && resp.bytes == 24 && sock.written == 24);
+    }
+    {
+        int order[3] = {};
+        int pos = 0;
+        struct seq_node : work_node
+        {
+            int id;
+            int* out;
+            int* idx;
+
+            static void run(work_node* p)
+            {
+                auto* s = static_cast<seq_node*>(p);
+                s->out[(*s->idx)++] = s->id;
+            }
+
+            static void nop(work_node*) noexcept {}
+
+            seq_node(int i, int* o, int* k) noexcept
+                : work_node{&run, &nop, nullptr}, id(i), out(o), idx(k)
+            {
+            }
+        };
+        seq_node n1{1, order, &pos};
+        seq_node n2{2, order, &pos};
+        seq_node n3{3, order, &pos};
+        work_queue q0;
+        work_queue q1;
+        work_queue q2;
+        q0.push_front(work_item{});
+        assert(q0.empty());
+        q1.push_front(work_item{&n2});
+        q0.splice(std::move(q1));
+        assert(q1.empty() && !q0.empty());
+        q0.splice(q0);
+        q0.push_front(work_item{&n1});
+        q2.push(work_item{&n3});
+        q0.splice(std::move(q2));
+        assert(q2.empty());
+        while (auto w = q0.pop())
+            w.resume();
+        assert(pos == 3 && order[0] == 1 && order[1] == 2 && order[2] == 3);
+
+        chain_state cs;
+        cs.bind(std::noop_coroutine(), executor_ref(ex), nullptr);
+        coro_chain cc = cs.bind_and_park(
+            std::noop_coroutine(), std::noop_coroutine(), executor_ref(ex));
+        void* raw = cc.release_address();
+        assert(!cc && raw == static_cast<void*>(&cs));
+        coro_chain restored = coro_chain::from_address(raw);
+        assert(restored.release_handle() == std::noop_coroutine());
+    }
 
     // Section 4.3 executor_ref
     executor_ref ref(ex);
