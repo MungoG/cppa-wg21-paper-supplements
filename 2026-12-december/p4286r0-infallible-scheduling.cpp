@@ -1,7 +1,6 @@
 // P4286R0 Verification Suite
 //
-// Compiles and executes every C++ code block in P4286R0
-// (d4286-infallible-scheduling.md), verifying:
+// Compiles and executes every C++ code block in P4286R0, verifying:
 //   - Section 2: off-strand RAII destructor unwinding when rescheduling fails
 //   - Section 4: 3-channel worker_loop::sender failing C++26 infallible-scheduler
 //     on both set_error_t and environment-independent set_stopped_t, inline
@@ -10,9 +9,9 @@
 //     symmetric transfer, post strong-exception guarantee, and RAII teardown
 //
 // Build (standalone C++20):
-//   cl /std:c++20 /EHsc /W4 d4286-infallible-scheduling.cpp
-//   g++ -std=c++20 -pthread -Wall -Wextra -Werror d4286-infallible-scheduling.cpp
-//   clang++ -std=c++20 -pthread -Wall -Wextra -Werror d4286-infallible-scheduling.cpp
+//   cl /std:c++20 /EHsc /W4 p4286r0-infallible-scheduling.cpp
+//   g++ -std=c++20 -pthread -Wall -Wextra -Werror p4286r0-infallible-scheduling.cpp
+//   clang++ -std=c++20 -pthread -Wall -Wextra -Werror p4286r0-infallible-scheduling.cpp
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -88,7 +87,7 @@ struct socket {
     read_awaiter async_read() noexcept { return {this}; }
 };
 
-// Verbatim code block from Section 2 of d4286-infallible-scheduling.md:
+// Verbatim code block from Section 2 of P4286R0:
 struct strand_guard {
     int expected_tid;
     int* destroyed_tid;
@@ -306,7 +305,7 @@ struct worker_loop {
     template<class Rcvr>
     struct operation;
 
-    // Verbatim code block from Section 4 of d4286-infallible-scheduling.md:
+    // Verbatim code block from Section 4 of P4286R0:
     struct sender {
         using sender_concept = sender_tag;
         template<class Self, class... Env>
@@ -630,7 +629,7 @@ public:
     }
 };
 
-// Verbatim code block from Section 5 of d4286-infallible-scheduling.md:
+// Verbatim code block from Section 5 of P4286R0:
 struct work_node {
     void (*resume)(work_node*) = nullptr;
     void (*destroy)(work_node*) = nullptr;
